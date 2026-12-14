@@ -613,6 +613,16 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 	clientWriter := encoding.EncodeBodyAddons(bufferWriter, request, requestAddons, trafficState, false, ctx, connection, nil)
 	bufferWriter.SetFlushNext()
 
+	limited, leave := enterAccountCap(request.User.Email)
+	defer leave()
+	if limited {
+		// Vision's kernel splice bypasses the Link writer. Keep Vision framing
+		// but use the buffered copy path for the capped account.
+		inbound.CanSpliceCopy = 3
+		clientReader = cappedReader{Reader: clientReader, ctx: ctx, user: request.User.Email}
+		clientWriter = cappedWriter{Writer: clientWriter, ctx: ctx, user: request.User.Email}
+	}
+
 	if request.Command == protocol.RequestCommandRvs {
 		r, err := h.GetReverse(account)
 		if err != nil {
