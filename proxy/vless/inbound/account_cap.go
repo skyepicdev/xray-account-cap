@@ -37,6 +37,13 @@ type policyState struct {
 }
 
 func enterAccountCap(user string) (bool, func()) {
+	if automatic != nil {
+		if !validUser(user) {
+			automatic.bypassed.Add(1)
+			return false, func() {}
+		}
+		return true, func() {}
+	}
 	if policySocket == "" || !validUser(user) {
 		return false, func() {}
 	}
@@ -64,6 +71,15 @@ func init() {
 		panic("XRAY_ACCOUNT_CAP_SOCKET requires a private 0700 directory")
 	}
 	loadPolicies()
+	if raw := os.Getenv("XRAY_FAIR_SHARE_MBPS"); raw != "" {
+		mbps, err := strconv.Atoi(raw)
+		if err != nil || mbps < 1 || mbps > 10000 {
+			panic("invalid XRAY_FAIR_SHARE_MBPS")
+		}
+		if fairStatus()["activePolicies"] == 0 {
+			automatic = newFairScheduler(mbps)
+		}
+	}
 	listener, err := net.Listen("unix", policySocket)
 	if err != nil {
 		panic(err)
@@ -140,7 +156,7 @@ func serveCap(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Method == http.MethodGet && r.URL.Query().Get("user") == "" {
 		w.Header().Set("Content-Type", "application/json")
-		io.WriteString(w, `{"version":1,"protocol":"vless"}`)
+		json.NewEncoder(w).Encode(map[string]any{"version": 1, "protocol": "vless", "fairShare": fairStatus()})
 		return
 	}
 	if r.Method == http.MethodGet {
@@ -169,6 +185,10 @@ func serveCap(w http.ResponseWriter, r *http.Request) {
 	next.Expires = next.Expires.UTC()
 	if !validPolicy(next) {
 		http.Error(w, "invalid policy", http.StatusBadRequest)
+		return
+	}
+	if automatic != nil && next.Upload != 0 {
+		http.Error(w, "automatic scheduling enabled", http.StatusConflict)
 		return
 	}
 	value, _ := policies.LoadOrStore(next.User, &policyState{})
@@ -234,6 +254,9 @@ func makeBucket(mbps int) *rate.Limiter {
 
 // Preserve buffer and packet boundaries; reserve tokens in bounded chunks.
 func waitForBytes(ctx context.Context, user string, upload bool, length int) error {
+	if automatic != nil {
+		return automatic.wait(ctx, user, upload, length)
+	}
 	for length > 0 {
 		bucket, expiry, changed := currentBucket(user, upload)
 		if bucket == nil {

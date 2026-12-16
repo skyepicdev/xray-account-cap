@@ -29,12 +29,25 @@ import (
 )
 
 func TestAccountCapReality(t *testing.T) {
+	runAccountReality(t, 0, 2, 8, nil)
+}
+
+func runAccountReality(t *testing.T, budget, accounts, xudpConcurrency int, bench func(*realityBench)) {
+	runAccountFixture(t, budget, accounts, xudpConcurrency, "", bench)
+}
+
+func runAccountFixture(t *testing.T, budget, accounts, xudpConcurrency int, statsAddr string, bench func(*realityBench)) {
+	t.Helper()
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
 	socket := filepath.Join(dir, "control.sock")
 	t.Setenv("XRAY_ACCOUNT_CAP_SOCKET", socket)
+	t.Setenv("XRAY_FAIR_SHARE_MBPS", "")
+	if budget > 0 {
+		t.Setenv("XRAY_FAIR_SHARE_MBPS", fmt.Sprint(budget))
+	}
 	decoyKey, err := ecdh.X25519().GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -51,7 +64,7 @@ func TestAccountCapReality(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer decoy.Close()
+	t.Cleanup(func() { decoy.Close() })
 	go func() {
 		for {
 			conn, err := decoy.Accept()
@@ -91,13 +104,14 @@ func TestAccountCapReality(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer endpoint.Close()
+	t.Cleanup(func() { endpoint.Close() })
+	b := &realityBench{t: t, budget: budget}
 	tcpAddr := endpoint.Addr().(*net.TCPAddr)
 	datagrams, err := net.ListenUDP("udp", &net.UDPAddr{IP: tcpAddr.IP, Port: tcpAddr.Port})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer datagrams.Close()
+	t.Cleanup(func() { datagrams.Close() })
 	go func() {
 		payload := make([]byte, 1200)
 		for {
@@ -121,6 +135,10 @@ func TestAccountCapReality(t *testing.T) {
 				if _, err := io.ReadFull(conn, op[:]); err != nil {
 					return
 				}
+				if bench != nil {
+					b.serve(conn, op[0])
+					return
+				}
 				if op[0] == 'U' {
 					if _, err := io.CopyN(io.Discard, conn, chunkFor(op[0])); err == nil {
 						conn.Write([]byte{1})
@@ -135,11 +153,33 @@ func TestAccountCapReality(t *testing.T) {
 	users := []string{"8da02a8b-06a0-4b1a-8068-b0cdd6056a51", "87e0cb4d-f045-4a1f-a469-d9e6d50e6a3f"}
 	serverPort, aPort, bPort := tcp.PickPort(), tcp.PickPort(), tcp.PickPort()
 	server := fmt.Sprintf(`{"inbounds":[{"listen":"127.0.0.1","port":%d,"protocol":"vless","settings":{"decryption":"none","clients":[{"id":%q,"email":"101","flow":"xtls-rprx-vision"},{"id":%q,"email":"102","flow":"xtls-rprx-vision"}]},"streamSettings":{"network":"raw","security":"reality","realitySettings":{"target":%q,"serverNames":["pilot.example"],"privateKey":%q,"shortIds":["0123456789abcdef"]}}}],"outbounds":[{"protocol":"freedom","settings":{"finalRules":[{"action":"allow"}]}}]}`, serverPort, users[0], users[1], decoy.Addr().String(), private)
+	if statsAddr != "" {
+		server = fmt.Sprintf(`{"api":{"tag":"api","listen":%q,"services":["StatsService"]},"stats":{},"policy":{"levels":{"0":{"statsUserUplink":true,"statsUserDownlink":true}}},%s`, statsAddr, server[1:])
+	}
 	target := endpoint.Addr().(*net.TCPAddr)
 	client := func(port fmt.Stringer, user string) string {
 		return fmt.Sprintf(`{"inbounds":[{"listen":"127.0.0.1","port":%s,"protocol":"dokodemo-door","settings":{"address":"127.0.0.1","port":%d,"network":"tcp,udp"}}],"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"127.0.0.1","port":%d,"users":[{"id":%q,"encryption":"none","flow":"xtls-rprx-vision"}]}]},"mux":{"enabled":true,"concurrency":-1,"xudpConcurrency":8},"streamSettings":{"network":"raw","security":"reality","realitySettings":{"fingerprint":"chrome","serverName":"pilot.example","password":%q,"shortId":"0123456789abcdef"}}}]}`, port.String(), target.Port, serverPort, user, public)
 	}
 	configs := []string{server, client(aPort, users[0]), client(bPort, users[1])}
+	if bench != nil {
+		b.serverPort = int(serverPort)
+		configs[1] = strings.Replace(configs[1], `"xudpConcurrency":8`, fmt.Sprintf(`"xudpConcurrency":%d`, xudpConcurrency), 1)
+		b.ports = []string{aPort.String(), bPort.String()}
+		if accounts > 2 {
+			configs[0], configs[1] = b.extraAccounts(server, configs[1], users[0], accounts)
+		}
+		if binary := os.Getenv("XRAY_BENCH_BINARY"); binary != "" {
+			if !filepath.IsAbs(binary) {
+				t.Fatal("XRAY_BENCH_BINARY must be an absolute path")
+			}
+			if _, err := os.Stat(binary); err != nil {
+				t.Fatal(err)
+			}
+			original := testBinaryPath
+			testBinaryPath = binary
+			defer func() { testBinaryPath = original }()
+		}
+	}
 	if err := BuildXray(); err != nil {
 		t.Fatal(err)
 	}
@@ -168,6 +208,7 @@ func TestAccountCapReality(t *testing.T) {
 		}
 		// Only the server exposes the local control socket.
 		t.Setenv("XRAY_ACCOUNT_CAP_SOCKET", "")
+		t.Setenv("XRAY_FAIR_SHARE_MBPS", "")
 	}
 
 	control := &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{
@@ -176,6 +217,12 @@ func TestAccountCapReality(t *testing.T) {
 		},
 	}}
 	defer control.CloseIdleConnections()
+	if bench != nil {
+		b.pid = serverProc[0].Process.Pid
+		b.control = control
+		bench(b)
+		return
+	}
 	update := func(revision, up, down, wantStatus int) map[string]any {
 		t.Helper()
 		body := fmt.Sprintf(`{"user":"101","revision":%d,"uploadMbps":%d,"downloadMbps":%d,"expiresAt":%q}`,
