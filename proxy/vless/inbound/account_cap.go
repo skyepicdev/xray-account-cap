@@ -306,11 +306,46 @@ func (r cappedReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 
 type cappedWriter struct {
 	buf.Writer
-	ctx  context.Context
-	user string
+	ctx     context.Context
+	user    string
+	padding *bool
+	batch   int
 }
 
 func (w cappedWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	// Deliver each completed grant before requesting more. Only byte streams
+	// past Vision framing can be split. Writers own only the supplied prefix.
+	if w.batch > 0 && !*w.padding {
+		for len(mb) > 0 {
+			if int(mb[0].Len()) > w.batch {
+				// SplitSize copies a partial first buffer into a standard buf.Size buffer.
+				rest, prefix := buf.SplitSize(mb, int32(min(w.batch, buf.Size)))
+				if err := w.writeGrant(prefix); err != nil {
+					buf.ReleaseMulti(rest)
+					return err
+				}
+				mb = rest
+				continue
+			}
+			n, size := 1, int(mb[0].Len())
+			for n < len(mb) && size+int(mb[n].Len()) <= w.batch {
+				size += int(mb[n].Len())
+				n++
+			}
+			if n == len(mb) {
+				break
+			}
+			if err := w.writeGrant(mb[:n:n]); err != nil {
+				buf.ReleaseMulti(mb[n:])
+				return err
+			}
+			mb = mb[n:]
+		}
+	}
+	return w.writeGrant(mb)
+}
+
+func (w cappedWriter) writeGrant(mb buf.MultiBuffer) error {
 	if err := waitForBytes(w.ctx, w.user, false, int(mb.Len())); err != nil {
 		buf.ReleaseMulti(mb)
 		return err

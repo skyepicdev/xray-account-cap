@@ -620,7 +620,14 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 		// but use the buffered copy path for the capped account.
 		inbound.CanSpliceCopy = 3
 		clientReader = cappedReader{Reader: clientReader, ctx: ctx, user: request.User.Email}
-		clientWriter = cappedWriter{Writer: clientWriter, ctx: ctx, user: request.User.Email}
+		writer := cappedWriter{Writer: clientWriter, ctx: ctx, user: request.User.Email}
+		if automatic != nil && request.Command == protocol.RequestCommandTCP {
+			// A TLS record must not be fragmented during Vision's framing decision.
+			writer.padding = &trafficState.Inbound.IsPadding
+			// Keep a typical TLS application record together at low rates.
+			writer.batch = min(64<<10, max(2*buf.Size, automatic.mbps*125))
+		}
+		clientWriter = writer
 	}
 
 	if request.Command == protocol.RequestCommandRvs {
